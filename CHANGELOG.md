@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.0
+
+### Added
+
+- Added **Backup Energy Today** and **Backup Energy Total** (kWh) for the EPS output. Both counters restore their values after a Home Assistant restart. The daily counter resets at local day rollover. The counters use fresh backup power readings and skip gaps in telemetry.
+- Added three diagnostic sensors: **Last Successful Modbus Read**, **Modbus Response Time** (ms), and **Modbus Timeout Count**. The timeout counter includes individual retry attempts and resets when the integration reloads. The diagnostic entities remain available during polling failures.
+- Added `write_status` and `write_error` attributes to Number, Select, and Time of Use controls. The status tracks idle, pending, confirmed, failed, and cancelled operations (`idle`, `pending`, `confirmed`, `error`, and `cancelled`).
+
+### Fixed
+
+- Controls show the requested value immediately, even while a Modbus poll is in progress. Failed or cancelled operations clear the pending value. Overlapping requests keep the latest input visible, and the Modbus cache stays in sync with confirmed values and rollbacks.
+- After a lost write acknowledgement, the integration reconnects and reads back the affected registers before repeating the write. A single-register write falls back from FC06 to FC16 if readback cannot confirm it. After a successful fallback, subsequent single-register writes use FC16 for the rest of the session.
+- Restored fallback EV charger detection for older configurations without a saved charger list. Detection reads all six identification registers.
+- Fixed **Grid To Load Energy Total** by including register 2069 in the read that provides the 32-bit counter.
+- Preserved custom sensor entity IDs by migrating only recognized legacy defaults for grid active power and EV charger sensors.
+
 ## 1.2.1.dev2
 
 ### Development prerelease

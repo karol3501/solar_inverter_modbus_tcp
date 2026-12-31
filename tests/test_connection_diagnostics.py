@@ -103,6 +103,7 @@ class DiagnosticSensorTests(unittest.IsolatedAsyncioTestCase):
             'inverter_device_info': lambda coordinator: {'identifiers': {('solar_inverter_modbus_tcp', coordinator.entry_id)}},
             'DESCRIPTION': [], 'DERIVED': [],
             'SolarLoadEnergyTodaySensor': FakeEntity, 'SolarInverterEmsModeSensor': FakeEntity,
+            'SolarBackupEnergySensor': lambda coordinator, period: FakeEntity(coordinator),
         })
 
     async def test_setup_adds_three_diagnostic_sensors(self):
@@ -111,7 +112,7 @@ class DiagnosticSensorTests(unittest.IsolatedAsyncioTestCase):
                                       last_successful_read=None, response_time_ms=None, timeout_count=0)
         added = []
         await namespace['async_setup_entry'](None, SimpleNamespace(runtime_data=coordinator), added.extend)
-        diagnostics = added[2:]
+        diagnostics = [entity for entity in added if isinstance(entity, namespace['SolarConnectionDiagnosticSensor'])]
         self.assertEqual(len(diagnostics), 3)
         self.assertEqual([entity.native_value for entity in diagnostics], [None, None, 0])
         self.assertEqual(diagnostics[0]._attr_device_class, 'timestamp')
