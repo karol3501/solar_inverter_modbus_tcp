@@ -55,7 +55,19 @@ GEN_DESCRIPTION = [d("Generator Voltage L1", "r103", 0.1, "V", "voltage", "measu
 
 EV_CHARGER_DESCRIPTION = [d("EV Charger Connection Status", "r3200"), d("EV Charger Communication Address", "r3201"), d("EV Charger Serial Number", "r3202", word_count=4), d("EV Charger Start Mode", "r3206"), d("EV Charger Bill Start Mode", "r3207"), d("EV Charger Bill End Mode", "r3208"), d("EV Charger Software Version", "r3209"), d("EV Charger Type", "r3210"), d("EV Charger Minimum Charge Power", "r3211", 0.1, "kW", "power", "measurement"), d("EV Charger Status", "r3212"), d("EV Charger Error Code", "r3213"), d("EV Charger Rated Power", "r3214"), d("EV Charger Real Output Power", "r3215"), d("EV Charger Output Percentage Set", "r3216"), d("EV Charger Offline Charge Power Limit", "r3217"), d("EV Charger Output Power Set", "r3218"), d("EV Charger Gun Status", "r3219"), d("EV Charger Output Voltage", "r3220", 0.1, "V", "voltage", "measurement"), d("EV Charger Output Current", "r3221", 0.1, "A", "current", "measurement"), d("EV Charger Output Power", "r3222", 0.1, "kW", "power", "measurement"), d("EV Charger Output Time", "r3223", 1, "min", None, "measurement"), d("EV Charger Output Energy", "r3224", 0.1, "kWh", "energy", "total_increasing")]
 
-DERIVED = [("work_status_text", "Work Status", None, None, None, ()), ("total_pv_power", "Total PV Power", "W", "power", "measurement", ("PV1 Power", "PV2 Power", "PV3 Power", "PV4 Power")), ("total_grid_power", "Grid Active Power", "W", "power", "measurement", ("Grid Active Power L1", "Grid Active Power L2", "Grid Active Power L3")), ("total_inverter_power", "Inverter Active Power", "W", "power", "measurement", ("Inverter Active Power L1", "Inverter Active Power L2", "Inverter Active Power L3")), ("backup_active_power", "Backup Active Power", "W", "power", "measurement", ("Backup Active Power A", "Backup Active Power B", "Backup Active Power C")), ("load_power", "Load Power", "W", "power", "measurement", ("Inverter Active Power", "Grid Active Power"))]
+DERIVED = [
+    ("work_status_text", "Work Status", None, None, None, (), (0,)),
+    ("total_pv_power", "Total PV Power", "W", "power", "measurement",
+     ("PV1 Power", "PV2 Power", "PV3 Power", "PV4 Power"), (29,)),
+    ("total_grid_power", "Grid Active Power", "W", "power", "measurement",
+     ("Grid Active Power L1", "Grid Active Power L2", "Grid Active Power L3"), (1078,)),
+    ("total_inverter_power", "Inverter Active Power", "W", "power", "measurement",
+     ("Inverter Active Power L1", "Inverter Active Power L2", "Inverter Active Power L3"), (74,)),
+    ("backup_active_power", "Backup Active Power", "W", "power", "measurement",
+     ("Backup Active Power A", "Backup Active Power B", "Backup Active Power C"), (92,)),
+    ("load_power", "Load Power", "W", "power", "measurement",
+     ("Inverter Active Power", "Grid Active Power"), (74, 1078)),
+]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback) -> None:
@@ -66,13 +78,12 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
     entities: list[sensor.SensorEntity] = [
         SolarInverterSensor(coordinator, description) for description in descriptions
     ]
-    if coordinator.enable_ev_charger:
-        if 1 in coordinator.ev_chargers:
-            device_info = ev_charger_device_info(coordinator)
-            entities.extend(
-                SolarInverterSensor(coordinator, description, device_info)
-                for description in EV_CHARGER_DESCRIPTION
-            )
+    if coordinator.enable_ev_charger and 1 in (coordinator.ev_chargers or ()):
+        device_info = ev_charger_device_info(coordinator)
+        entities.extend(
+            SolarInverterSensor(coordinator, description, device_info)
+            for description in EV_CHARGER_DESCRIPTION
+        )
     entities.extend(SolarDerivedSensor(coordinator, *item) for item in DERIVED)
     entities.append(SolarLoadEnergyTodaySensor(coordinator))
     entities.extend(SolarBackupEnergySensor(coordinator, period) for period in ("today", "total"))
@@ -83,6 +94,7 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
             ("last_successful_read", "Last Successful Modbus Read", sensor.SensorDeviceClass.TIMESTAMP, None, None),
             ("response_time_ms", "Modbus Response Time", sensor.SensorDeviceClass.DURATION, "ms", sensor.SensorStateClass.MEASUREMENT),
             ("timeout_count", "Modbus Timeout Count", None, None, sensor.SensorStateClass.TOTAL_INCREASING),
+            ("stale_block_count", "Stale Modbus Blocks", None, None, None),
         )
     )
     async_add_entities(entities)
@@ -111,6 +123,12 @@ class SolarConnectionDiagnosticSensor(CoordinatorEntity[SolarInverterCoordinator
     @property
     def native_value(self):
         return getattr(self.coordinator, self._key)
+
+    @property
+    def extra_state_attributes(self):
+        if self._key == "stale_block_count":
+            return {"blocks": self.coordinator.modbus_block_diagnostics(stale_only=True)}
+        return None
 
 
 class SolarInverterSensor(CoordinatorEntity[SolarInverterCoordinator], sensor.SensorEntity):
@@ -147,9 +165,13 @@ class SolarInverterSensor(CoordinatorEntity[SolarInverterCoordinator], sensor.Se
 
     @property
     def extra_state_attributes(self):
-        if self.entity_description.modbus_address is None:
+        address = self.entity_description.modbus_address
+        if address is None:
             return None
-        attributes = {"modbus_address": str(self.entity_description.modbus_address)}
+        attributes = {
+            "modbus_address": str(address),
+            "modbus_status": self.coordinator.measurement_status(address),
+        }
         if self.entity_description.data_key == "r1023":
             raw_code = self.coordinator.data.get("r1023")
             if raw_code is not None:
@@ -158,10 +180,21 @@ class SolarInverterSensor(CoordinatorEntity[SolarInverterCoordinator], sensor.Se
 
 
 class SolarDerivedSensor(CoordinatorEntity[SolarInverterCoordinator], sensor.SensorEntity):
-    def __init__(self, coordinator: SolarInverterCoordinator, data_key: str, name: str, unit: str | None, device_class: str | None, state_class: str | None, source_sensors: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        coordinator: SolarInverterCoordinator,
+        data_key: str,
+        name: str,
+        unit: str | None,
+        device_class: str | None,
+        state_class: str | None,
+        source_sensors: tuple[str, ...],
+        source_addresses: tuple[int, ...],
+    ) -> None:
         super().__init__(coordinator)
         self._data_key = data_key
         self._source_sensors = source_sensors
+        self._source_addresses = source_addresses
         self._attr_name = name
         self._attr_unique_id = f"{DOMAIN}_{coordinator.entry_id}_{data_key}"
         self._attr_has_entity_name = True
@@ -176,7 +209,11 @@ class SolarDerivedSensor(CoordinatorEntity[SolarInverterCoordinator], sensor.Sen
 
     @property
     def extra_state_attributes(self):
-        return {"calculated": True, "source_sensors": list(self._source_sensors)}
+        return {
+            "calculated": True,
+            "source_sensors": list(self._source_sensors),
+            "modbus_status": self.coordinator.measurement_status(*self._source_addresses),
+        }
 
 
 class SolarLoadEnergyTodaySensor(CoordinatorEntity[SolarInverterCoordinator], sensor.SensorEntity, RestoreEntity):
@@ -233,6 +270,7 @@ class SolarLoadEnergyTodaySensor(CoordinatorEntity[SolarInverterCoordinator], se
         return {
             "calculated": True,
             "source_sensors": ["Load Energy Use Total"],
+            "modbus_status": self.coordinator.measurement_status(2056),
             "baseline_total": self._baseline,
             "reset_date": self._reset_date,
         }
@@ -274,30 +312,29 @@ class SolarBackupEnergySensor(CoordinatorEntity[SolarInverterCoordinator], senso
 
     def _handle_coordinator_update(self) -> None:
         if self._restored:
-            now = dt_util.utcnow()
-            today = dt_util.as_local(now).date().isoformat()
+            today = dt_util.now().date().isoformat()
             if self._period == "today" and today != self._reset_date:
                 self._energy = 0.0
                 self._reset_date = today
                 self._last_sample = None
                 self._last_power = None
-            if self.coordinator.backup_power_fresh:
-                raw = self.coordinator.data.get("backup_active_power")
-                if raw is not None:
+            sample = self.coordinator.backup_power_sample
+            if sample is None:
+                self._last_sample = None
+                self._last_power = None
+            else:
+                sampled_at, raw = sample
+                if sampled_at != self._last_sample and (
+                    self._period != "today" or dt_util.as_local(sampled_at).date().isoformat() == today
+                ):
                     power = max(0.0, float(raw))
                     if self._last_sample is not None:
-                        seconds = (now - self._last_sample).total_seconds()
+                        seconds = (sampled_at - self._last_sample).total_seconds()
                         max_gap = max(300.0, 3 * self.coordinator.update_interval.total_seconds())
                         if 0 < seconds <= max_gap:
                             self._energy += (self._last_power + power) * seconds / 7200000.0
-                    self._last_sample = now
+                    self._last_sample = sampled_at
                     self._last_power = power
-                else:
-                    self._last_sample = None
-                    self._last_power = None
-            else:
-                self._last_sample = None
-                self._last_power = None
         super()._handle_coordinator_update()
 
     @property
@@ -306,8 +343,12 @@ class SolarBackupEnergySensor(CoordinatorEntity[SolarInverterCoordinator], senso
 
     @property
     def extra_state_attributes(self):
-        return {"calculated": True, "source_sensors": ["Backup Active Power"],
-                "reset_date": self._reset_date if self._period == "today" else None}
+        return {
+            "calculated": True,
+            "source_sensors": ["Backup Active Power"],
+            "modbus_status": self.coordinator.measurement_status(92),
+            "reset_date": self._reset_date if self._period == "today" else None,
+        }
 
 
 class SolarInverterEmsModeSensor(CoordinatorEntity[SolarInverterCoordinator], sensor.SensorEntity):
@@ -326,4 +367,7 @@ class SolarInverterEmsModeSensor(CoordinatorEntity[SolarInverterCoordinator], se
 
     @property
     def extra_state_attributes(self):
-        return {"modbus_address": "4300"}
+        return {
+            "modbus_address": "4300",
+            "modbus_status": self.coordinator.measurement_status(4300),
+        }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.1.0
+
+### Added
+
+- Added `modbus_status` to telemetry, a **Stale Modbus Blocks** diagnostic sensor, and downloadable Home Assistant diagnostics with the polling group and last successful read per block.
+
+### Changed
+
+- Poll live power, voltage, and connection status at the existing scan interval. Poll energy counters, temperatures, and most settings every 60 seconds or twice the scan interval, whichever is longer. The first cycle still reads both groups.
+- Keep cached values during partial read failures and mark the affected measurements as stale. Calculated measurements report the status of all required blocks.
+
+### Fixed
+
+- Count each fresh EPS power sample once, including when a control write sends additional entity updates. Skip intervals across failed EPS reads.
+
 ## 2.0.1
 
 ### Fixed

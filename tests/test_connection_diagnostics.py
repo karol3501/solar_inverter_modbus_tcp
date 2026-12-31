@@ -1,8 +1,8 @@
 """Connection metrics cover real requests and remain visible during outages."""
 
-from datetime import datetime, timezone
-from types import SimpleNamespace
 import unittest
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import test_control_writes
@@ -19,7 +19,7 @@ class RequestDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         result = await coordinator.async_modbus_request('read_holding_registers', 259, 1)
         self.assertEqual(result, [42])
         self.assertEqual(coordinator.response_time_ms, 125)
-        self.assertEqual(coordinator.last_successful_read.tzinfo, timezone.utc)
+        self.assertEqual(coordinator.last_successful_read.tzinfo, UTC)
         self.assertEqual(coordinator.timeout_count, 0)
 
     async def test_write_does_not_change_last_successful_read(self):
@@ -36,7 +36,7 @@ class RequestDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout_keeps_last_success_and_counts_each_attempt(self):
         coordinator = make_coordinator()
-        timestamp = datetime.now(timezone.utc)
+        timestamp = datetime.now(UTC)
         coordinator.last_successful_read = timestamp
         coordinator.response_time_ms = 123
         coordinator.unit.read_holding_registers = AsyncMock(side_effect=TimeoutError())
@@ -106,24 +106,31 @@ class DiagnosticSensorTests(unittest.IsolatedAsyncioTestCase):
             'SolarBackupEnergySensor': lambda coordinator, period: FakeEntity(coordinator),
         })
 
-    async def test_setup_adds_three_diagnostic_sensors(self):
+    async def test_setup_adds_connection_and_stale_block_diagnostics(self):
         namespace = self.namespace()
         coordinator = SimpleNamespace(entry_id='entry', enable_generator=False, enable_ev_charger=False,
-                                      last_successful_read=None, response_time_ms=None, timeout_count=0)
+                                      last_successful_read=None, response_time_ms=None, timeout_count=0,
+                                      stale_block_count=1,
+                                      modbus_block_diagnostics=Mock(return_value={'FC04 91-94': {'status': 'stale'}}))
         added = []
         await namespace['async_setup_entry'](None, SimpleNamespace(runtime_data=coordinator), added.extend)
         diagnostics = [entity for entity in added if isinstance(entity, namespace['SolarConnectionDiagnosticSensor'])]
-        self.assertEqual(len(diagnostics), 3)
-        self.assertEqual([entity.native_value for entity in diagnostics], [None, None, 0])
+        self.assertEqual(len(diagnostics), 4)
+        self.assertEqual([entity.native_value for entity in diagnostics], [None, None, 0, 1])
         self.assertEqual(diagnostics[0]._attr_device_class, 'timestamp')
         self.assertEqual(diagnostics[1]._attr_native_unit_of_measurement, 'ms')
         self.assertTrue(all(entity._attr_entity_category == 'diagnostic' for entity in diagnostics))
         self.assertTrue(all(entity.available for entity in diagnostics))
-        self.assertEqual(len({entity._attr_unique_id for entity in diagnostics}), 3)
+        self.assertEqual(len({entity._attr_unique_id for entity in diagnostics}), 4)
         coordinator.last_update_success = False
         coordinator.timeout_count = 7
         self.assertTrue(diagnostics[2].available)
         self.assertEqual(diagnostics[2].native_value, 7)
+        self.assertEqual(
+            diagnostics[3].extra_state_attributes,
+            {'blocks': {'FC04 91-94': {'status': 'stale'}}},
+        )
+        coordinator.modbus_block_diagnostics.assert_called_once_with(stale_only=True)
 
     async def test_unique_ids_are_scoped_to_config_entries(self):
         cls = self.namespace()['SolarConnectionDiagnosticSensor']

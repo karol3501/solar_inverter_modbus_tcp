@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -51,7 +52,33 @@ def _put_block(data: dict[str, object], values: list[int], start: int) -> None:
 
 def _is_connection_error(error: Exception) -> bool:
     text = str(error).lower()
-    return "timeout" in text or "connection lost" in text or "connection" in text
+    return isinstance(error, TimeoutError) or "timeout" in text or "connection" in text
+
+
+@dataclass
+class ModbusBlock:
+    """Schedule and freshness of one bounded Modbus read."""
+
+    function: str
+    address: int
+    count: int
+    interval: int
+    slow: bool = False
+    last_attempt_at: float | None = None
+    last_success_at: float | None = None
+    last_read: datetime | None = None
+    problem: str | None = None
+
+    @property
+    def stale_after(self) -> int:
+        return max(30, 2 * self.interval)
+
+    def status(self, now: float) -> str:
+        if self.last_success_at is None:
+            return "not_read"
+        if self.problem or now - self.last_success_at >= self.stale_after:
+            return "stale"
+        return "fresh"
 
 
 class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
@@ -89,7 +116,11 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
         self.last_successful_read: datetime | None = None
         self.response_time_ms: float | None = None
         self.timeout_count = 0
-        self.backup_power_fresh = False
+        self.fast_poll_interval = update_interval
+        self.slow_poll_interval = max(60, 2 * update_interval)
+        self.backup_power_sample: tuple[datetime, int] | None = None
+        self._blocks: list[ModbusBlock] = []
+        self._blocks_by_address: dict[int, ModbusBlock] = {}
         super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=timedelta(seconds=update_interval))
 
     async def async_modbus_request(self, method: str, *args):
@@ -103,7 +134,7 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
             raise
         self.response_time_ms = round((time.monotonic() - started) * 1000, 1)
         if method.startswith("read_") and len(result) == args[1]:
-            self.last_successful_read = datetime.now(timezone.utc)
+            self.last_successful_read = datetime.now(UTC)
         return result
 
     def _debug(self, message: str, *args: object) -> None:
@@ -161,7 +192,7 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
         try:
             await self.async_modbus_request("write_register", address, value)
             return
-        except Exception as err:  # noqa: BLE001
+        except Exception as err:
             if not _is_connection_error(err):
                 raise
             _LOGGER.warning(
@@ -194,7 +225,7 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
                 await asyncio.sleep(_INTER_REQUEST_DELAY)
                 await self.async_modbus_request("write_registers", address, values)
                 return
-            except Exception as err:  # noqa: BLE001
+            except Exception as err:
                 last_error = err
                 if not _is_connection_error(err):
                     raise
@@ -239,75 +270,135 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
             self._debug("MODBUS UPDATE SUCCESS | successful=%s | failed=%s | duration=%.3fs", self._successful_requests, self._failed_requests, time.monotonic() - started)
             return data
 
-    async def _async_update_data_locked(self) -> dict[str, object]:
-        input_blocks = [
-            (0, 39), (45, 7), (62, 15), (81, 3), (91, 4), (113, 3),
-            (201, 1), (1022, 4), (1046, 4), (1060, 1), (1078, 6),
-            (2000, 70), (2100, 36),
+    async def _async_prepare_blocks(self) -> None:
+        """Keep known register ranges intact and put live telemetry first."""
+        if self.enable_ev_charger and self.ev_chargers is None:
+            try:
+                values = await self._read_input(3200, 6)
+                status, address, *serial = values
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("EV CHARGER DETECTION FAILED | charger=1 | address=3200 | error=%s", err)
+                self.ev_chargers = ()
+            else:
+                _put_block(self._last_data, values, 3200)
+                self.ev_chargers = (1,) if status == 1 and 1 <= address <= 247 and any(serial) else ()
+            _LOGGER.info("EV CHARGER DETECTION | detected=%s", list(self.ev_chargers))
+
+        fast_input = [
+            (0, 39), (45, 7), (62, 15), (81, 3), (91, 4),
+            (1022, 4), (1046, 4), (1078, 6),
         ]
         if self.enable_generator:
-            input_blocks.append((103, 9))
+            fast_input.append((103, 9))
 
-        if self.enable_ev_charger:
-            if self.ev_chargers is None:
-                for charger, address in ((1, 3200),):
-                    try:
-                        values = await self._read_input(address, 6)
-                        _put_block(self._last_data, values, address)
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.warning("EV CHARGER DETECTION FAILED | charger=%s | address=%s | error=%s", charger, address, err)
-                detected = []
-                for charger, base_address in ((1, 3200),):
-                    serial_words = [
-                        self._last_data.get(f"r{base_address + offset}")
-                        for offset in range(2, 6)
-                    ]
-                    if (
-                        int(self._last_data.get(f"r{base_address}", 0)) == 1
-                        and 1
-                        <= int(self._last_data.get(f"r{base_address + 1}", 0))
-                        <= 247
-                        and all(word is not None for word in serial_words)
-                        and any(int(word) != 0 for word in serial_words)
-                    ):
-                        detected.append(charger)
-                self.ev_chargers = tuple(detected)
-                _LOGGER.info("EV CHARGER DETECTION | detected=%s", list(self.ev_chargers))
-            for charger in self.ev_chargers:
-                if charger == 1:
-                    input_blocks.append((3200, 25))
+        slow_input = [(113, 3), (201, 1), (1060, 1), (2000, 70), (2100, 36)]
+        slow_holding = [(259, 1), (306, 4), (4300, 8)]
+        if self.enable_ev_charger and 1 in (self.ev_chargers or ()):
+            fast_input.append((3200, 25))
+            slow_holding.append((4700, 5))
 
-        holding_blocks = [(259, 1), (306, 4), (4300, 8), (4446, 15)]
-        if self.enable_ev_charger:
-            for charger in self.ev_chargers or ():
-                holding_blocks.append((4700, 5))
-        total_requests = len(input_blocks) + len(holding_blocks)
+        # The existing 4446 block includes the live peak meter power at 4447.
+        self._blocks = [
+            *(
+                ModbusBlock("FC04", start, count, self.fast_poll_interval)
+                for start, count in fast_input
+            ),
+            ModbusBlock("FC03", 4446, 15, self.fast_poll_interval),
+            *(
+                ModbusBlock("FC04", start, count, self.slow_poll_interval, slow=True)
+                for start, count in slow_input
+            ),
+            *(
+                ModbusBlock("FC03", start, count, self.slow_poll_interval, slow=True)
+                for start, count in slow_holding
+            ),
+        ]
+        self._blocks_by_address = {
+            address: block
+            for block in self._blocks
+            for address in range(block.address, block.address + block.count)
+        }
+
+    def measurement_status(self, *addresses: int) -> str:
+        """Combine freshness across the blocks required by one measurement."""
+        now = time.monotonic()
+        statuses = {
+            block.status(now) if (block := self._blocks_by_address.get(address)) else "not_read"
+            for address in addresses
+        }
+        if "not_read" in statuses:
+            return "not_read"
+        return "stale" if "stale" in statuses else "fresh"
+
+    def modbus_block_diagnostics(self, *, stale_only: bool = False) -> dict[str, dict[str, object]]:
+        """Report block health without exposing actual register values or connection details."""
+        now = time.monotonic()
+        result = {}
+        for block in self._blocks:
+            status = block.status(now)
+            if stale_only and status == "fresh":
+                continue
+            end = block.address + block.count - 1
+            result[f"{block.function} {block.address}-{end}"] = {
+                "poll_group": "slow" if block.slow else "fast",
+                "interval_seconds": block.interval,
+                "stale_after_seconds": block.stale_after,
+                "status": status,
+                "last_successful_read": block.last_read.isoformat() if block.last_read else None,
+                "problem": block.problem,
+            }
+        return result
+
+    @property
+    def stale_block_count(self) -> int:
+        now = time.monotonic()
+        return sum(block.status(now) != "fresh" for block in self._blocks)
+
+    async def _async_update_data_locked(self) -> dict[str, object]:
+        if not self._blocks:
+            await self._async_prepare_blocks()
+        now = time.monotonic()
+        due = [
+            block for block in self._blocks
+            if not block.slow or block.last_attempt_at is None
+            or now - block.last_attempt_at >= block.interval
+        ]
         data: dict[str, object] = self._last_data.copy()
         self._successful_requests = 0
         self._failed_requests = 0
 
         connection_failed = False
-        self.backup_power_fresh = False
-        for function, blocks in (("FC04", input_blocks), ("FC03", holding_blocks)):
-            for address, count in blocks:
-                try:
-                    values = await (self._read_input(address, count) if function == "FC04" else self._read_holding(address, count))
-                    _put_block(data, values, address)
-                    if function == "FC04" and address == 91:
-                        self.backup_power_fresh = True
-                    self._successful_requests += 1
-                except Exception as err:  # noqa: BLE001
-                    self._failed_requests += 1
-                    connection_failed = _is_connection_error(err)
-                    _LOGGER.warning("MODBUS BLOCK SKIPPED | %s | address=%s | range=%s-%s | using last good data | error=%s", function, address, address, address + count - 1, err)
-                    if connection_failed:
-                        _LOGGER.warning("MODBUS CONNECTION RECOVERY | stopping current poll after failed %s request; next poll will reconnect", function)
-                        break
+        backup_read_at = None
+        for block in due:
             if connection_failed:
-                break
+                block.problem = "skipped_after_connection_error"
+                continue
+            block.last_attempt_at = time.monotonic()
+            read = self._read_input if block.function == "FC04" else self._read_holding
+            try:
+                values = await read(block.address, block.count)
+                _put_block(data, values, block.address)
+            except Exception as err:  # noqa: BLE001
+                self._failed_requests += 1
+                connection_failed = _is_connection_error(err)
+                block.problem = "connection_error" if connection_failed else "read_failed"
+                _LOGGER.warning(
+                    "MODBUS BLOCK SKIPPED | %s | address=%s | count=%s | using last good data | error=%s",
+                    block.function, block.address, block.count, err,
+                )
+                if connection_failed:
+                    _LOGGER.warning("MODBUS CONNECTION RECOVERY | next poll will reconnect")
+                continue
+            block.last_success_at = time.monotonic()
+            block.last_read = datetime.now(UTC)
+            block.problem = None
+            self._successful_requests += 1
+            if block.function == "FC04" and block.address == 91:
+                backup_read_at = block.last_read
 
         if self._successful_requests == 0:
-            raise UpdateFailed(f"Modbus telemetry update failed: all {total_requests} requests failed")
+            self.backup_power_sample = None
+            raise UpdateFailed(f"Modbus telemetry update failed: all {len(due)} scheduled requests failed or were skipped")
 
         if "r21_raw" in data and "r22_raw" in data:
             data["r21"] = _u32(data["r21_raw"], data["r22_raw"])
@@ -340,5 +431,9 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
         if "r4446" in data:
             data["peak_meter_baseline_soc"] = int(data["r4446"]) // 256
             data["peak_meter_reserved_soc"] = int(data["r4446"]) % 256
+
+        self.backup_power_sample = (
+            (backup_read_at, int(data["backup_active_power"])) if backup_read_at is not None else None
+        )
 
         return data

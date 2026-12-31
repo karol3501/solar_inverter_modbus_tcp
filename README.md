@@ -49,7 +49,11 @@ After installation:
 
 Each integration entry creates its own Home Assistant device for the inverter. When EV chargers are enabled and detected, each charger is added as a separate device named `EV Charger <serial number>` and contains only its own entities.
 
-The polling interval is the target interval between completed update cycles. The actual duration depends on the enabled telemetry blocks and the Modbus response time.
+The configured polling interval is used for live power, voltage, and connection status. Energy counters, temperatures, and most settings are polled every 60 seconds or twice the configured interval, whichever is longer. The first update reads both groups. Actual timing depends on the Modbus response time and enabled blocks.
+
+The `modbus_status` attribute shows whether a measurement is `fresh`, `stale`, or `not_read`. During a partial poll failure, the last good value remains visible. A block becomes stale after a failed or skipped read, or after twice its polling interval without a successful read (at least 30 seconds). A block that has never been read appears as `not_read`. A full poll failure makes the measurement entities unavailable.
+
+The **Stale Modbus Blocks** sensor counts stale and unread blocks. Use **Download diagnostics** on the integration entry to see the polling group, status, and last successful read for every enabled block.
 
 ## Updates
 

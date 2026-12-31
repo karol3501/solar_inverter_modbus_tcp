@@ -10,9 +10,11 @@ import ast
 import asyncio
 import logging
 import os
+import unittest
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 
 
 ROOT = Path(os.environ.get('SOLAR_TEST_ROOT', Path(__file__).resolve().parents[1]))
@@ -34,26 +36,44 @@ def load_definitions(filename, names, namespace):
 
 
 class PollingTests(unittest.IsolatedAsyncioTestCase):
-    def make_coordinator(self, *, enabled=False, chargers=None, status=1, address=1, serial=123, fail_detection=False, fail_all=False):
+    def make_coordinator(
+        self, *, enabled=False, chargers=None, status=1, address=1, serial=123,
+        fail_detection=False, fail_all=False, interval=10, failures=None, generator=False,
+    ):
         class FakeCoordinatorBase:
             def __class_getitem__(cls, item):
                 return cls
 
+            def __init__(self, hass, logger, *, name, update_interval):
+                self.update_interval = update_interval
+
+        self.clock = SimpleNamespace(now=0.0)
         namespace = load_definitions('coordinator.py', {
-            '_i16', '_i32', '_u32', '_u64', '_put_block', '_is_connection_error', 'SolarInverterCoordinator',
-        }, {'DataUpdateCoordinator': FakeCoordinatorBase, 'UpdateFailed': RuntimeError, '_LOGGER': logging.getLogger(__name__)})
-        coordinator = namespace['SolarInverterCoordinator'].__new__(namespace['SolarInverterCoordinator'])
-        coordinator.enable_generator = False
-        coordinator.enable_ev_charger = enabled
-        coordinator.ev_chargers = chargers
-        coordinator._last_data = {}
+            '_i16', '_i32', '_u32', '_u64', '_put_block', '_is_connection_error',
+            'ModbusBlock', 'SolarInverterCoordinator',
+        }, {
+            'DataUpdateCoordinator': FakeCoordinatorBase, 'UpdateFailed': RuntimeError,
+            '_LOGGER': logging.getLogger(__name__), 'DOMAIN': DOMAIN,
+            'dataclass': dataclass, 'datetime': datetime, 'timedelta': timedelta,
+            'UTC': UTC, 'asyncio': asyncio, 'time': SimpleNamespace(monotonic=lambda: self.clock.now),
+        })
+        coordinator = namespace['SolarInverterCoordinator'](
+            None, None, 'entry', update_interval=interval, enable_generator=generator,
+            enable_ev_charger=enabled, ev_chargers=chargers,
+        )
+        failures = {} if failures is None else failures
         calls = []
 
         async def read_input(start, count):
             calls.append(('input', start, count))
             if fail_all or (fail_detection and start == 3200):
                 raise RuntimeError('illegal address')
-            registers = {3200: status, 3201: address, 3205: serial, 2068: 1, 2069: 2}
+            if start in failures:
+                raise failures[start]
+            registers = {
+                29: 180, 74: 200, 92: 240, 1079: 100, 2068: 1, 2069: 2,
+                3200: status, 3201: address, 3205: serial,
+            }
             return [registers.get(register, 0) for register in range(start, start + count)]
 
         async def read_holding(start, count):
@@ -110,6 +130,116 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         coordinator, _ = self.make_coordinator(fail_all=True)
         with self.assertRaisesRegex(RuntimeError, 'all .* requests failed'):
             await coordinator._async_update_data_locked()
+
+
+    async def test_poll_reads_fast_blocks_on_each_cycle_and_slow_blocks_when_due(self):
+        coordinator, calls = self.make_coordinator()
+        await coordinator._async_update_data()
+        self.assertEqual(len(calls), 17)
+        self.assertEqual(coordinator.slow_poll_interval, 60)
+        self.assertIn(('input', 2100, 36), calls)
+        self.assertIn(('holding', 4300, 8), calls)
+
+        for now in (10, 59, 60):
+            self.clock.now = now
+            calls.clear()
+            data = await coordinator._async_update_data()
+            self.assertEqual(len(calls), 9 if now < 60 else 17)
+            self.assertIn(('input', 91, 4), calls)
+            self.assertIn(('holding', 4446, 15), calls)
+            self.assertEqual(data['r2068'], 65538)
+            self.assertEqual(coordinator.stale_block_count, 0)
+
+    async def test_slow_interval_remains_longer_than_custom_fast_interval(self):
+        coordinator, calls = self.make_coordinator(interval=90)
+        self.assertEqual(coordinator.slow_poll_interval, 180)
+
+        await coordinator._async_update_data()
+        self.clock.now = 90
+        calls.clear()
+        await coordinator._async_update_data()
+        self.assertNotIn(('input', 201, 1), calls)
+
+        self.clock.now = 180
+        await coordinator._async_update_data()
+        self.assertIn(('input', 201, 1), calls)
+
+    async def test_unread_block_stays_separate_until_first_success(self):
+        failures = {91: RuntimeError('illegal address')}
+        coordinator, _ = self.make_coordinator(failures=failures)
+        data = await coordinator._async_update_data()
+        self.assertNotIn('backup_active_power', data)
+        self.assertIsNone(coordinator.backup_power_sample)
+        self.assertEqual(coordinator.measurement_status(92), 'not_read')
+        self.assertEqual(coordinator.stale_block_count, 1)
+        self.assertEqual(coordinator.modbus_block_diagnostics(stale_only=True), {
+            'FC04 91-94': {
+                'poll_group': 'fast', 'interval_seconds': 10, 'stale_after_seconds': 30,
+                'status': 'not_read', 'last_successful_read': None, 'problem': 'read_failed',
+            },
+        })
+
+        failures.clear()
+        self.clock.now = 10
+        await coordinator._async_update_data()
+        self.assertEqual(coordinator.measurement_status(92), 'fresh')
+        self.assertEqual(coordinator.backup_power_sample[1], 240)
+
+    async def test_partial_read_failure_marks_only_results_that_use_the_block(self):
+        failures = {}
+        coordinator, _ = self.make_coordinator(failures=failures)
+        await coordinator._async_update_data()
+
+        self.clock.now = 10
+        failures[1078] = RuntimeError('illegal address')
+        data = await coordinator._async_update_data()
+        self.assertEqual(data['total_grid_power'], -100)
+        self.assertEqual(coordinator.measurement_status(29), 'fresh')
+        self.assertEqual(coordinator.measurement_status(74, 1078), 'stale')
+        self.assertEqual(coordinator.measurement_status(2056), 'fresh')
+        details = coordinator.modbus_block_diagnostics(stale_only=True)
+        self.assertEqual(list(details), ['FC04 1078-1083'])
+        self.assertIsNotNone(details['FC04 1078-1083']['last_successful_read'])
+
+        self.clock.now = 20
+        failures.clear()
+        await coordinator._async_update_data()
+        self.assertEqual(coordinator.measurement_status(74, 1078), 'fresh')
+        self.assertEqual(coordinator.stale_block_count, 0)
+
+    async def test_connection_failure_leaves_unattempted_slow_blocks_due(self):
+        failures = {}
+        coordinator, calls = self.make_coordinator(failures=failures)
+        await coordinator._async_update_data()
+
+        self.clock.now = 60
+        failures[62] = TimeoutError()
+        calls.clear()
+        await coordinator._async_update_data()
+        self.assertIsNone(coordinator.backup_power_sample)
+        self.assertNotIn(('input', 2000, 70), calls)
+        details = coordinator.modbus_block_diagnostics(stale_only=True)
+        self.assertEqual(details['FC04 62-76']['problem'], 'connection_error')
+        self.assertEqual(details['FC04 2000-2069']['problem'], 'skipped_after_connection_error')
+
+        self.clock.now = 70
+        failures.clear()
+        await coordinator._async_update_data()
+        self.assertIn(('input', 2000, 70), calls)
+        self.assertEqual(coordinator.stale_block_count, 0)
+
+    async def test_read_freshness_ages_at_different_rates(self):
+        coordinator, _ = self.make_coordinator()
+        await coordinator._async_update_data()
+
+        self.clock.now = 30
+        self.assertEqual(coordinator.measurement_status(29), 'stale')
+        self.assertEqual(coordinator.measurement_status(2056), 'fresh')
+        self.assertNotIn('FC04 103-111', coordinator.modbus_block_diagnostics())
+
+        self.clock.now = 120
+        self.assertEqual(coordinator.measurement_status(2056), 'stale')
+        self.assertEqual(coordinator.stale_block_count, 17)
 
 
 class PlatformSetupTests(unittest.IsolatedAsyncioTestCase):

@@ -1,13 +1,13 @@
 """Regression tests for immediate control feedback and write recovery."""
 
 import asyncio
-from datetime import time as datetime_time
-from datetime import datetime, timezone
 import logging
-from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from datetime import UTC, datetime
+from datetime import time as datetime_time
 from functools import wraps
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from test_review_regressions import load_definitions
 
@@ -32,7 +32,7 @@ def make_coordinator():
         '_WRITE_RETRIES': 2, '_RETRY_DELAY': 0, '_INTER_REQUEST_DELAY': 0,
         '_READ_RETRIES': 2, 'UpdateFailed': RuntimeError,
         'asyncio': asyncio,
-        'time': __import__('time'), 'datetime': datetime, 'timezone': timezone,
+        'time': __import__('time'), 'datetime': datetime, 'UTC': UTC,
     })
     coordinator_type = namespace['SolarInverterCoordinator']
     coordinator = coordinator_type.__new__(coordinator_type)
