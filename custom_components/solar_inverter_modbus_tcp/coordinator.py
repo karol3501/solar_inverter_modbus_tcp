@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from math import ceil
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -68,17 +69,18 @@ class ModbusBlock:
     last_success_at: float | None = None
     last_read: datetime | None = None
     problem: str | None = None
+    status: str = "not_read"
+    stale_after_seconds: int = 0
 
-    @property
-    def stale_after(self) -> int:
-        return max(30, 2 * self.interval)
-
-    def status(self, now: float) -> str:
+    def complete_poll(self, finished: float, poll_duration: int) -> None:
+        """Evaluate the last value against the completed cycle's time budget."""
+        self.stale_after_seconds = max(30, 2 * self.interval) + poll_duration
         if self.last_success_at is None:
-            return "not_read"
-        if self.problem or now - self.last_success_at >= self.stale_after:
-            return "stale"
-        return "fresh"
+            self.status = "not_read"
+            return
+        if self.problem is None and finished - self.last_success_at >= self.stale_after_seconds:
+            self.problem = "overdue"
+        self.status = "stale" if self.problem else "fresh"
 
 
 class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
@@ -120,7 +122,9 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
         self.slow_poll_interval = max(60, 2 * update_interval)
         self.backup_power_sample: tuple[datetime, int] | None = None
         self._blocks: list[ModbusBlock] = []
-        self._blocks_by_address: dict[int, ModbusBlock] = {}
+        self._block_indices_by_address: dict[int, int] = {}
+        self.last_poll_completed_at: datetime | None = None
+        self.last_poll_duration_seconds: float | None = None
         super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=timedelta(seconds=update_interval))
 
     async def async_modbus_request(self, method: str, *args):
@@ -263,7 +267,10 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
             started = time.monotonic()
             try:
                 data = await self._async_update_data_locked()
-            except Exception:
+            except Exception as err:
+                if isinstance(err, UpdateFailed) and not self.last_update_success:
+                    # Home Assistant skips listener notifications on repeated coordinator failures.
+                    self.async_update_listeners()
                 _LOGGER.exception("MODBUS UPDATE FAILED | entry_id=%s", self.entry_id)
                 raise
             self._last_data = data.copy()
@@ -313,18 +320,18 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
                 for start, count in slow_holding
             ),
         ]
-        self._blocks_by_address = {
-            address: block
-            for block in self._blocks
+        self._block_indices_by_address = {
+            address: index
+            for index, block in enumerate(self._blocks)
             for address in range(block.address, block.address + block.count)
         }
 
     def measurement_status(self, *addresses: int) -> str:
         """Combine freshness across the blocks required by one measurement."""
-        now = time.monotonic()
+        indices = (self._block_indices_by_address.get(address) for address in addresses)
         statuses = {
-            block.status(now) if (block := self._blocks_by_address.get(address)) else "not_read"
-            for address in addresses
+            self._blocks[index].status if index is not None else "not_read"
+            for index in indices
         }
         if "not_read" in statuses:
             return "not_read"
@@ -332,18 +339,16 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
 
     def modbus_block_diagnostics(self, *, stale_only: bool = False) -> dict[str, dict[str, object]]:
         """Report block health without exposing actual register values or connection details."""
-        now = time.monotonic()
         result = {}
         for block in self._blocks:
-            status = block.status(now)
-            if stale_only and status == "fresh":
+            if stale_only and block.status == "fresh":
                 continue
             end = block.address + block.count - 1
             result[f"{block.function} {block.address}-{end}"] = {
                 "poll_group": "slow" if block.slow else "fast",
                 "interval_seconds": block.interval,
-                "stale_after_seconds": block.stale_after,
-                "status": status,
+                "stale_after_seconds": block.stale_after_seconds,
+                "status": block.status,
                 "last_successful_read": block.last_read.isoformat() if block.last_read else None,
                 "problem": block.problem,
             }
@@ -351,17 +356,18 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
 
     @property
     def stale_block_count(self) -> int:
-        now = time.monotonic()
-        return sum(block.status(now) != "fresh" for block in self._blocks)
+        return sum(block.status != "fresh" for block in self._blocks)
 
     async def _async_update_data_locked(self) -> dict[str, object]:
         if not self._blocks:
             await self._async_prepare_blocks()
-        now = time.monotonic()
+        started = time.monotonic()
+        # A cancelled or in-flight read must not change the last published block health.
+        blocks = [replace(block) for block in self._blocks]
         due = [
-            block for block in self._blocks
+            block for block in blocks
             if not block.slow or block.last_attempt_at is None
-            or now - block.last_attempt_at >= block.interval
+            or started - block.last_attempt_at >= block.interval
         ]
         data: dict[str, object] = self._last_data.copy()
         self._successful_requests = 0
@@ -395,6 +401,14 @@ class SolarInverterCoordinator(DataUpdateCoordinator[dict[str, object]]):
             self._successful_requests += 1
             if block.function == "FC04" and block.address == 91:
                 backup_read_at = block.last_read
+
+        finished = time.monotonic()
+        duration = finished - started
+        for block in blocks:
+            block.complete_poll(finished, ceil(duration))
+        self._blocks = blocks
+        self.last_poll_duration_seconds = round(duration, 3)
+        self.last_poll_completed_at = datetime.now(UTC)
 
         if self._successful_requests == 0:
             self.backup_power_sample = None

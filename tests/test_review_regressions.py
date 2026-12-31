@@ -11,8 +11,9 @@ import asyncio
 import logging
 import os
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,6 +47,11 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
 
             def __init__(self, hass, logger, *, name, update_interval):
                 self.update_interval = update_interval
+                self.last_update_success = True
+                self.notifications = 0
+
+            def async_update_listeners(self):
+                self.notifications += 1
 
         self.clock = SimpleNamespace(now=0.0)
         namespace = load_definitions('coordinator.py', {
@@ -54,7 +60,8 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         }, {
             'DataUpdateCoordinator': FakeCoordinatorBase, 'UpdateFailed': RuntimeError,
             '_LOGGER': logging.getLogger(__name__), 'DOMAIN': DOMAIN,
-            'dataclass': dataclass, 'datetime': datetime, 'timedelta': timedelta,
+            'dataclass': dataclass, 'replace': replace, 'ceil': ceil,
+            'datetime': datetime, 'timedelta': timedelta,
             'UTC': UTC, 'asyncio': asyncio, 'time': SimpleNamespace(monotonic=lambda: self.clock.now),
         })
         coordinator = namespace['SolarInverterCoordinator'](
@@ -130,7 +137,6 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         coordinator, _ = self.make_coordinator(fail_all=True)
         with self.assertRaisesRegex(RuntimeError, 'all .* requests failed'):
             await coordinator._async_update_data_locked()
-
 
     async def test_poll_reads_fast_blocks_on_each_cycle_and_slow_blocks_when_due(self):
         coordinator, calls = self.make_coordinator()
@@ -228,18 +234,87 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('input', 2000, 70), calls)
         self.assertEqual(coordinator.stale_block_count, 0)
 
-    async def test_read_freshness_ages_at_different_rates(self):
+    async def test_long_poll_keeps_the_previous_snapshot_until_it_finishes(self):
         coordinator, _ = self.make_coordinator()
         await coordinator._async_update_data()
+        previous_blocks = coordinator.modbus_block_diagnostics()
+        previous_completion = coordinator.last_poll_completed_at
+        original_read = coordinator._read_input
+        observed = []
 
-        self.clock.now = 30
-        self.assertEqual(coordinator.measurement_status(29), 'stale')
-        self.assertEqual(coordinator.measurement_status(2056), 'fresh')
-        self.assertNotIn('FC04 103-111', coordinator.modbus_block_diagnostics())
+        async def read_input(start, count):
+            if start == 62:
+                self.clock.now = 45
+                observed.append((
+                    coordinator.modbus_block_diagnostics(),
+                    coordinator.stale_block_count,
+                    coordinator.measurement_status(29, 1078),
+                    coordinator.last_poll_completed_at,
+                ))
+            return await original_read(start, count)
 
-        self.clock.now = 120
-        self.assertEqual(coordinator.measurement_status(2056), 'stale')
+        coordinator._read_input = read_input
+        self.clock.now = 10
+        await coordinator._async_update_data()
+
+        self.assertEqual(observed, [(previous_blocks, 0, 'fresh', previous_completion)])
+        blocks = coordinator.modbus_block_diagnostics()
+        self.assertEqual(coordinator.last_poll_duration_seconds, 35)
+        self.assertEqual(blocks['FC04 0-38']['stale_after_seconds'], 65)
+        self.assertEqual(blocks['FC04 2000-2069']['stale_after_seconds'], 155)
+        self.assertEqual(blocks['FC04 2000-2069']['last_successful_read'],
+                         previous_blocks['FC04 2000-2069']['last_successful_read'])
+        self.assertNotIn('FC04 103-111', blocks)
+        self.assertEqual(coordinator.measurement_status(29, 1078), 'fresh')
+        self.assertEqual(coordinator.stale_block_count, 0)
+
+    async def test_cancelled_poll_keeps_previous_health_and_slow_reads_due(self):
+        coordinator, calls = self.make_coordinator()
+        await coordinator._async_update_data()
+        previous_blocks = coordinator.modbus_block_diagnostics()
+        original_read = coordinator._read_input
+
+        async def read_input(start, count):
+            if start == 2000:
+                raise asyncio.CancelledError
+            return await original_read(start, count)
+
+        coordinator._read_input = read_input
+        self.clock.now = 60
+        with self.assertRaises(asyncio.CancelledError):
+            await coordinator._async_update_data()
+        self.assertEqual(coordinator.modbus_block_diagnostics(), previous_blocks)
+
+        self.clock.now = 70
+        coordinator._read_input = original_read
+        calls.clear()
+        await coordinator._async_update_data()
+        self.assertIn(('input', 113, 3), calls)
+        self.assertIn(('input', 2000, 70), calls)
+
+    async def test_repeated_outage_updates_block_diagnostic_entities(self):
+        failures = {}
+        coordinator, _ = self.make_coordinator(failures=failures)
+        await coordinator._async_update_data()
+        failures[0] = TimeoutError()
+
+        self.clock.now = 10
+        with self.assertRaises(RuntimeError):
+            await coordinator._async_update_data()
+        self.assertEqual(coordinator.notifications, 0)
+        self.assertEqual(coordinator.stale_block_count, 9)
+
+        # The coordinator has already marked the entities unavailable.
+        coordinator.last_update_success = False
+        self.clock.now = 60
+        with self.assertRaises(RuntimeError):
+            await coordinator._async_update_data()
+        self.assertEqual(coordinator.notifications, 1)
         self.assertEqual(coordinator.stale_block_count, 17)
+        self.assertEqual(
+            coordinator.modbus_block_diagnostics(stale_only=True)['FC04 2000-2069']['problem'],
+            'skipped_after_connection_error',
+        )
 
 
 class PlatformSetupTests(unittest.IsolatedAsyncioTestCase):

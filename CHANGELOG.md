@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.1
+
+### Fixed
+
+- Publish block health once per completed Modbus poll so the measurement attributes, stale block count, and downloaded diagnostics use the same snapshot.
+- Allow for the measured poll duration when evaluating the age of a reading. Failed or skipped reads still mark the affected blocks as stale, and unread blocks remain distinct.
+- Refresh the stale-block diagnostic during consecutive failed polls.
+
 ## 2.1.0
 
 ### Added
