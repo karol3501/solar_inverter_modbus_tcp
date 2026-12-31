@@ -1,0 +1,94 @@
+name: Publish 2.1.0 test release
+
+on:
+  push:
+    branches:
+      - automation/publish-2.1.0-prerelease
+    paths:
+      - .github/workflows/publish-2.1.0-prerelease.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-2.1.0-prerelease
+  cancel-in-progress: false
+
+env:
+  VERSION: 2.1.0
+  RELEASE_BRANCH: release/2.1
+  TARGET: cab30b6f147a1482ec5d0e663d68af698fd50e94
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+
+      - name: Run regression tests
+        run: python3 -m unittest discover -s tests
+
+      - name: HACS validation
+        uses: hacs/action@885037da508419fd08c13515967aec868dfdee2d # main
+        with:
+          category: integration
+
+      - name: Hassfest validation
+        uses: home-assistant/actions/hassfest@a7c616ce81ccda50150bf1595786c71b1883fabb # master
+
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out validated release candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+
+      - name: Verify the version and extract release notes
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          manifest = Path("custom_components/solar_inverter_modbus_tcp/manifest.json")
+          if json.loads(manifest.read_text())["version"] != version:
+              raise SystemExit("The manifest does not match the test release version.")
+
+          changelog = Path("CHANGELOG.md").read_text()
+          match = re.search(rf"(?ms)^## {re.escape(version)}\n.*?(?=^## |\Z)", changelog)
+          if not match:
+              raise SystemExit("The changelog does not contain release notes.")
+
+          Path("release_notes.md").write_text(
+              "Test release for HACS. Select this version explicitly when testing.\n\n"
+              + match.group(0).strip()
+              + "\n"
+          )
+          PY
+
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          branch_sha="$(gh api "repos/$GH_REPO/git/ref/heads/$RELEASE_BRANCH" --jq .object.sha)"
+          test "$branch_sha" = "$TARGET"
+          existing_tag="$(git ls-remote origin "refs/tags/$VERSION" | cut -f1)"
+          if [ -n "$existing_tag" ] && [ "$existing_tag" != "$TARGET" ]; then
+            echo "The existing tag points to another commit." >&2
+            exit 1
+          fi
+          gh release create "$VERSION" --target "$TARGET" \
+            --title "$VERSION (Test)" --notes-file release_notes.md \
+            --prerelease --latest=false
