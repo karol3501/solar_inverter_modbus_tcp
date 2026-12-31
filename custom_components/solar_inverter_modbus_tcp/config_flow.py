@@ -348,13 +348,10 @@ class SolarInverterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     def async_get_options_flow(config_entry):
-        return SolarInverterOptionsFlow(config_entry)
+        return SolarInverterOptionsFlow()
 
 
 class SolarInverterOptionsFlow(config_entries.OptionsFlow):
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self.config_entry = config_entry
-
     async def _detect_ev_chargers(self) -> list[int]:
         params = ModbusTcpParams(
             host=self.config_entry.data[CONF_HOST],

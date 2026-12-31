@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1
+
+### Fixed
+
+- Fixed the **Configure** dialog failing to open. Home Assistant now supplies the options flow with the existing configuration entry, so the form opens with the saved settings.
+
 ## 2.0.0
 
 ### Added
